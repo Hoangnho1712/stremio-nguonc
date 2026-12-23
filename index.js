@@ -4,7 +4,7 @@ const axios = require('axios');
 const https = require('https');
 const { AsyncLocalStorage } = require('async_hooks');
 
-const ADDON_VERSION = '11.2.0';
+const ADDON_VERSION = '11.3.0';
 const NGUONC_API = 'https://phim.nguonc.com/api';
 const KKPHIM_API = 'https://phimapi.com';
 const KKPHIM_IMG_CDN = 'https://phimimg.com';
@@ -351,7 +351,6 @@ function classifyServerAudio(serverName = '') {
 // Chỉ xử lý file text .m3u8 (~20KB) trên Vercel; video .ts vẫn phát 100% trực tiếp từ CDN!
 // ============================================================================
 const AD_SEGMENT_PATTERNS = [
-    /(?:^|\/)convertv\d+\//i,
     /(?:^|\/)v\d+\/[a-f0-9]{16,}\//i,
     /(?:^|\/)(?:adjump|ads|advert|quangcao|preroll|midroll)\//i
 ];
@@ -483,6 +482,13 @@ function stripAdsFromMediaPlaylist(rawText, playlistUrl) {
             AD_SEGMENT_PATTERNS.some(re => re.test(e.rawUri) || re.test(e.absUrl))
         );
 
+        // Các đoạn convertv*/ ở phút ~3 thực chất là đoạn PHIM GỐC được re-encode kèm banner/logo nhỏ,
+        // KHÔNG phải video quảng cáo chèn rời — phải giữ lại để không bị mất ~24 giây nội dung phim!
+        const isReencodedMoviePart = sec.entries.every(e => /(?:^|\/)convertv\d+\//i.test(e.rawUri) || /(?:^|\/)convertv\d+\//i.test(e.absUrl));
+        if (isReencodedMoviePart) {
+            return false;
+        }
+
         // Khối kẹp giữa #EXT-X-DISCONTINUITY có đường dẫn khác thư mục phim chính và thời lượng ngắn (<= 120s)
         const allDifferentPrefix = dominantPrefix && sec.entries.every(e => e.prefix !== dominantPrefix);
         const isShortAlienBlock = sec.bounded && !isLastSection && allDifferentPrefix && sec.totalDuration <= 120 && sec.entries.length <= 30;
@@ -530,7 +536,7 @@ function stripAdsFromMediaPlaylist(rawText, playlistUrl) {
 }
 
 async function buildCleanM3u8(targetUrl, selfBaseUrl) {
-    const cacheKey = `clean_m3u8_v2:${targetUrl}`;
+    const cacheKey = `clean_m3u8_v3:${targetUrl}`;
     const cached = getCache(cacheKey);
     if (cached) return cached;
 
