@@ -643,8 +643,10 @@ function getRequestBaseUrl() {
 }
 
 function wrapCleanStreamUrl(m3u8Url, baseUrl) {
-    if (!baseUrl || !m3u8Url) return m3u8Url;
-    return `${baseUrl}/clean.m3u8?v=${ADDON_VERSION}&url=${encodeURIComponent(m3u8Url)}`;
+    if (!m3u8Url) return m3u8Url;
+    const cleanerBase = (process.env.CLEAN_M3U8_BASE || baseUrl || '').replace(/\/$/, '');
+    if (!cleanerBase) return m3u8Url;
+    return `${cleanerBase}/clean.m3u8?v=${ADDON_VERSION}&url=${encodeURIComponent(m3u8Url)}`;
 }
 
 // ============================================================================
