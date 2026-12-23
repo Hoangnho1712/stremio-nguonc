@@ -4,7 +4,7 @@ const axios = require('axios');
 const https = require('https');
 const { AsyncLocalStorage } = require('async_hooks');
 
-const ADDON_VERSION = '11.1.0';
+const ADDON_VERSION = '11.2.0';
 const NGUONC_API = 'https://phim.nguonc.com/api';
 const KKPHIM_API = 'https://phimapi.com';
 const KKPHIM_IMG_CDN = 'https://phimimg.com';
@@ -477,7 +477,7 @@ function stripAdsFromMediaPlaylist(rawText, playlistUrl) {
 
     // Đánh dấu các khối quảng cáo cần loại bỏ
     let removedCount = 0;
-    const keptSections = sections.filter((sec, idx) => {
+    const isAdFlags = sections.map((sec, idx) => {
         const isLastSection = idx === sections.length - 1;
         const hasExplicitAdUri = sec.entries.some(e =>
             AD_SEGMENT_PATTERNS.some(re => re.test(e.rawUri) || re.test(e.absUrl))
@@ -489,31 +489,48 @@ function stripAdsFromMediaPlaylist(rawText, playlistUrl) {
 
         if (hasExplicitAdUri || isShortAlienBlock) {
             removedCount += sec.entries.length;
-            return false;
+            return true;
         }
-        return true;
+        return false;
     });
 
     // Cơ chế an toàn: Không bao giờ xóa quá 25% tổng segment của phim (tránh lỗi cấu trúc lạ)
-    const finalSections = (totalSegments > 0 && removedCount / totalSegments <= 0.25) ? keptSections : sections;
+    const shouldFilter = totalSegments > 0 && removedCount / totalSegments <= 0.25;
 
     const output = [...headerLines];
-    for (const sec of finalSections) {
+    let hasEmittedSegment = false;
+    let needDiscontinuity = false;
+
+    for (let i = 0; i < sections.length; i++) {
+        const sec = sections[i];
+        if (shouldFilter && isAdFlags[i]) {
+            if (hasEmittedSegment) needDiscontinuity = true;
+            continue;
+        }
+
+        // Giữ đúng 1 thẻ #EXT-X-DISCONTINUITY tại vết cắt quảng cáo (hoặc ranh giới gốc)
+        // để trình phát Stremio reset đồng hồ PTS/DTS mượt mà, tránh bị khựng ở phút 3 & phút 15.
+        if (hasEmittedSegment && (needDiscontinuity || sec.bounded)) {
+            output.push('#EXT-X-DISCONTINUITY');
+        }
+        needDiscontinuity = false;
+
         for (const entry of sec.entries) {
             for (const m of entry.meta) output.push(m);
             output.push(entry.absUrl);
+            hasEmittedSegment = true;
         }
     }
     output.push('#EXT-X-ENDLIST');
     return {
         playlist: output.join('\n') + '\n',
-        removedSegments: (finalSections === keptSections) ? removedCount : 0,
+        removedSegments: shouldFilter ? removedCount : 0,
         totalSegments
     };
 }
 
 async function buildCleanM3u8(targetUrl, selfBaseUrl) {
-    const cacheKey = `clean_m3u8:${targetUrl}`;
+    const cacheKey = `clean_m3u8_v2:${targetUrl}`;
     const cached = getCache(cacheKey);
     if (cached) return cached;
 
