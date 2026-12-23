@@ -4,7 +4,7 @@ const axios = require('axios');
 const https = require('https');
 const { AsyncLocalStorage } = require('async_hooks');
 
-const ADDON_VERSION = '11.3.0';
+const ADDON_VERSION = '11.4.0';
 const NGUONC_API = 'https://phim.nguonc.com/api';
 const KKPHIM_API = 'https://phimapi.com';
 const KKPHIM_IMG_CDN = 'https://phimimg.com';
@@ -350,10 +350,25 @@ function classifyServerAudio(serverName = '') {
 // BỘ LỌC QUẢNG CÁO HLS (.M3U8) — XÓA SẠCH ĐOẠN CHÈN GIỮA PHIM (PHÚT 3, PHÚT 15...)
 // Chỉ xử lý file text .m3u8 (~20KB) trên Vercel; video .ts vẫn phát 100% trực tiếp từ CDN!
 // ============================================================================
+const CONVERT_AD_RE = /(?:^|\/)convertv\d+\//i;
+
 const AD_SEGMENT_PATTERNS = [
     /(?:^|\/)v\d+\/[a-f0-9]{16,}\//i,
     /(?:^|\/)(?:adjump|ads|advert|quangcao|preroll|midroll)\//i
 ];
+
+function stripConvertSubdir(absUrl) {
+    return absUrl.replace(/\/convertv\d+\//i, '/');
+}
+
+async function checkUrlExists(url) {
+    try {
+        const res = await http.head(url, { timeout: 2000 });
+        return res.status >= 200 && res.status < 400;
+    } catch {
+        return false;
+    }
+}
 
 function isSafeM3u8Url(rawUrl) {
     try {
@@ -397,7 +412,7 @@ function getSegmentPrefix(absUrl) {
     }
 }
 
-function stripAdsFromMediaPlaylist(rawText, playlistUrl) {
+async function stripAdsFromMediaPlaylist(rawText, playlistUrl) {
     const lines = rawText.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
 
     // Tách phần header playlist và phần danh sách segment theo từng khối #EXT-X-DISCONTINUITY
@@ -474,34 +489,54 @@ function stripAdsFromMediaPlaylist(rawText, playlistUrl) {
         }
     }
 
-    // Đánh dấu các khối quảng cáo cần loại bỏ
+    // Kiểm tra xem bản gốc sạch của đoạn convertv*/ (phút ~3) có còn tồn tại ở thư mục cha hay không.
+    // Trên KKPhim (kvp1202.com, phim1280.tv...), bản gốc sạch cùng tên file vẫn nằm ở thư mục cha với PTS liền mạch 100%!
+    let firstConvertCleanUrl = null;
+    for (const sec of sections) {
+        for (const e of sec.entries) {
+            if (CONVERT_AD_RE.test(e.rawUri) || CONVERT_AD_RE.test(e.absUrl)) {
+                firstConvertCleanUrl = stripConvertSubdir(e.absUrl);
+                break;
+            }
+        }
+        if (firstConvertCleanUrl) break;
+    }
+
+    const canRestoreCleanConvert = firstConvertCleanUrl ? await checkUrlExists(firstConvertCleanUrl) : false;
+
+    // Phân loại từng section: 'keep' | 'restore_clean' | 'drop_midroll' | 'drop_replace'
     let removedCount = 0;
-    const isAdFlags = sections.map((sec, idx) => {
+    let restoredCount = 0;
+    const sectionActions = sections.map((sec, idx) => {
         const isLastSection = idx === sections.length - 1;
+
+        // 1. Đoạn convertv*/ ở phút ~3 (KKPhim đè quảng cáo lên đoạn phim gốc)
+        const isConvertAd = sec.entries.some(e => CONVERT_AD_RE.test(e.rawUri) || CONVERT_AD_RE.test(e.absUrl));
+        if (isConvertAd) {
+            if (canRestoreCleanConvert) {
+                restoredCount += sec.entries.length;
+                return 'restore_clean';
+            }
+            removedCount += sec.entries.length;
+            return 'drop_replace';
+        }
+
+        // 2. Đoạn quảng cáo chèn rời giữa phim (phút 15: /v9/<hash>/segment_*.ts, adjump, ...)
         const hasExplicitAdUri = sec.entries.some(e =>
             AD_SEGMENT_PATTERNS.some(re => re.test(e.rawUri) || re.test(e.absUrl))
         );
-
-        // Các đoạn convertv*/ ở phút ~3 thực chất là đoạn PHIM GỐC được re-encode kèm banner/logo nhỏ,
-        // KHÔNG phải video quảng cáo chèn rời — phải giữ lại để không bị mất ~24 giây nội dung phim!
-        const isReencodedMoviePart = sec.entries.every(e => /(?:^|\/)convertv\d+\//i.test(e.rawUri) || /(?:^|\/)convertv\d+\//i.test(e.absUrl));
-        if (isReencodedMoviePart) {
-            return false;
-        }
-
-        // Khối kẹp giữa #EXT-X-DISCONTINUITY có đường dẫn khác thư mục phim chính và thời lượng ngắn (<= 120s)
         const allDifferentPrefix = dominantPrefix && sec.entries.every(e => e.prefix !== dominantPrefix);
         const isShortAlienBlock = sec.bounded && !isLastSection && allDifferentPrefix && sec.totalDuration <= 120 && sec.entries.length <= 30;
 
         if (hasExplicitAdUri || isShortAlienBlock) {
             removedCount += sec.entries.length;
-            return true;
+            return 'drop_midroll';
         }
-        return false;
+        return 'keep';
     });
 
-    // Cơ chế an toàn: Không bao giờ xóa quá 25% tổng segment của phim (tránh lỗi cấu trúc lạ)
-    const shouldFilter = totalSegments > 0 && removedCount / totalSegments <= 0.25;
+    // Cơ chế an toàn: Không bao giờ xóa quá 25% tổng segment của phim
+    const shouldDrop = totalSegments > 0 && removedCount / totalSegments <= 0.25;
 
     const output = [...headerLines];
     let hasEmittedSegment = false;
@@ -509,34 +544,40 @@ function stripAdsFromMediaPlaylist(rawText, playlistUrl) {
 
     for (let i = 0; i < sections.length; i++) {
         const sec = sections[i];
-        if (shouldFilter && isAdFlags[i]) {
-            if (hasEmittedSegment) needDiscontinuity = true;
+        const action = sectionActions[i];
+
+        if (shouldDrop && (action === 'drop_midroll' || action === 'drop_replace')) {
+            // Chỉ cần #EXT-X-DISCONTINUITY khi buộc phải xóa đoạn thay thế bị hụt PTS (drop_replace).
+            // Còn drop_midroll (phút 15) có PTS trước & sau nối khít 100% nên bỏ luôn không cần discontinuity!
+            if (action === 'drop_replace' && hasEmittedSegment) {
+                needDiscontinuity = true;
+            }
             continue;
         }
 
-        // Giữ đúng 1 thẻ #EXT-X-DISCONTINUITY tại vết cắt quảng cáo (hoặc ranh giới gốc)
-        // để trình phát Stremio reset đồng hồ PTS/DTS mượt mà, tránh bị khựng ở phút 3 & phút 15.
-        if (hasEmittedSegment && (needDiscontinuity || sec.bounded)) {
+        if (hasEmittedSegment && needDiscontinuity) {
             output.push('#EXT-X-DISCONTINUITY');
         }
         needDiscontinuity = false;
 
         for (const entry of sec.entries) {
+            const finalUrl = action === 'restore_clean' ? stripConvertSubdir(entry.absUrl) : entry.absUrl;
             for (const m of entry.meta) output.push(m);
-            output.push(entry.absUrl);
+            output.push(finalUrl);
             hasEmittedSegment = true;
         }
     }
     output.push('#EXT-X-ENDLIST');
     return {
         playlist: output.join('\n') + '\n',
-        removedSegments: shouldFilter ? removedCount : 0,
+        removedSegments: shouldDrop ? removedCount : 0,
+        restoredSegments: restoredCount,
         totalSegments
     };
 }
 
 async function buildCleanM3u8(targetUrl, selfBaseUrl) {
-    const cacheKey = `clean_m3u8_v3:${targetUrl}`;
+    const cacheKey = `clean_m3u8_v4:${targetUrl}`;
     const cached = getCache(cacheKey);
     if (cached) return cached;
 
@@ -564,7 +605,7 @@ async function buildCleanM3u8(targetUrl, selfBaseUrl) {
             if (variantUrls.length === 1) {
                 const subRes = await http.get(variantUrls[0], { responseType: 'text', timeout: 5000 });
                 const subText = typeof subRes.data === 'string' ? subRes.data : String(subRes.data || '');
-                const cleaned = stripAdsFromMediaPlaylist(subText, variantUrls[0]);
+                const cleaned = await stripAdsFromMediaPlaylist(subText, variantUrls[0]);
                 setCache(cacheKey, cleaned.playlist, 3600);
                 return cleaned.playlist;
             }
@@ -590,7 +631,7 @@ async function buildCleanM3u8(targetUrl, selfBaseUrl) {
             return rewritten;
         }
 
-        const cleaned = stripAdsFromMediaPlaylist(rawText, targetUrl);
+        const cleaned = await stripAdsFromMediaPlaylist(rawText, targetUrl);
         setCache(cacheKey, cleaned.playlist, 3600);
         return cleaned.playlist;
     });
