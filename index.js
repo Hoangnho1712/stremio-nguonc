@@ -2,12 +2,15 @@ const { addonBuilder, getRouter } = require('stremio-addon-sdk');
 const express = require('express');
 const axios = require('axios');
 const https = require('https');
+const { AsyncLocalStorage } = require('async_hooks');
 
-const ADDON_VERSION = '11.0.0';
+const ADDON_VERSION = '11.1.0';
 const NGUONC_API = 'https://phim.nguonc.com/api';
 const KKPHIM_API = 'https://phimapi.com';
 const KKPHIM_IMG_CDN = 'https://phimimg.com';
 const PORT = process.env.PORT || 7000;
+
+const requestContext = new AsyncLocalStorage();
 
 // Tối ưu cho Vercel Serverless: Tái sử dụng kết nối TLS trong cùng 1 lần gọi (giảm 150-300ms/request)
 // nhưng giới hạn chặt số socket rảnh và tự đóng nhanh sau khi xử lý xong.
@@ -81,8 +84,8 @@ async function withDedup(key, fn) {
 const builder = new addonBuilder({
     id: 'org.nguonc.stremio.v86',
     version: ADDON_VERSION,
-    name: 'NguonC + KKPhim (Direct Chuẩn)',
-    description: 'Bản tối ưu Vercel & Stremio: Luồng Direct m3u8 tốc độ cao, tự chuyển tập, chuẩn tỷ lệ Poster/Banner',
+    name: 'NguonC + KKPhim (Direct Không QC)',
+    description: 'Bản tối ưu Vercel & Stremio: Lọc sạch quảng cáo m3u8 KKPhim, tốc độ cao, tự chuyển tập, chuẩn Poster/Banner',
     resources: ['catalog', 'meta', 'stream'],
     types: ['movie', 'series', 'anime'],
     idPrefixes: ['tt', 'nguonc_'],
@@ -341,6 +344,246 @@ function classifyServerAudio(serverName = '') {
         return { badge: '🔊 Lồng Tiếng', group: 'longtieng', priority: 3 };
     }
     return { badge: '🇻🇳 Vietsub', group: 'vietsub', priority: 1 };
+}
+
+// ============================================================================
+// BỘ LỌC QUẢNG CÁO HLS (.M3U8) — XÓA SẠCH ĐOẠN CHÈN GIỮA PHIM (PHÚT 3, PHÚT 15...)
+// Chỉ xử lý file text .m3u8 (~20KB) trên Vercel; video .ts vẫn phát 100% trực tiếp từ CDN!
+// ============================================================================
+const AD_SEGMENT_PATTERNS = [
+    /(?:^|\/)convertv\d+\//i,
+    /(?:^|\/)v\d+\/[a-f0-9]{16,}\//i,
+    /(?:^|\/)(?:adjump|ads|advert|quangcao|preroll|midroll)\//i
+];
+
+function isSafeM3u8Url(rawUrl) {
+    try {
+        const u = new URL(rawUrl);
+        if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+        const host = u.hostname.toLowerCase();
+        if (
+            host === 'localhost' ||
+            host === '::1' ||
+            host.startsWith('127.') ||
+            host.startsWith('10.') ||
+            host.startsWith('192.168.') ||
+            host.startsWith('169.254.') ||
+            /^172\.(1[6-9]|2\d|3[01])\./.test(host)
+        ) {
+            return false;
+        }
+        return u.pathname.toLowerCase().includes('.m3u8') || u.search.toLowerCase().includes('.m3u8');
+    } catch {
+        return false;
+    }
+}
+
+function resolveTagUriAttr(line, baseUrl) {
+    return line.replace(/URI="([^"]+)"/i, (_, uri) => {
+        try {
+            return `URI="${new URL(uri, baseUrl).href}"`;
+        } catch {
+            return `URI="${uri}"`;
+        }
+    });
+}
+
+function getSegmentPrefix(absUrl) {
+    try {
+        const u = new URL(absUrl);
+        const lastSlash = u.pathname.lastIndexOf('/');
+        return `${u.origin}${lastSlash >= 0 ? u.pathname.slice(0, lastSlash + 1) : '/'}`;
+    } catch {
+        return '';
+    }
+}
+
+function stripAdsFromMediaPlaylist(rawText, playlistUrl) {
+    const lines = rawText.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+
+    // Tách phần header playlist và phần danh sách segment theo từng khối #EXT-X-DISCONTINUITY
+    const headerLines = [];
+    const sections = [];
+    let currentSection = { bounded: false, entries: [], totalDuration: 0 };
+    let pendingMeta = [];
+    let seenFirstSegmentOrDisc = false;
+    let totalSegments = 0;
+    const prefixCounts = new Map();
+
+    for (const line of lines) {
+        if (line === '#EXT-X-ENDLIST') continue;
+
+        if (line === '#EXT-X-DISCONTINUITY') {
+            seenFirstSegmentOrDisc = true;
+            if (currentSection.entries.length > 0) {
+                sections.push(currentSection);
+            }
+            currentSection = { bounded: true, entries: [], totalDuration: 0 };
+            pendingMeta = [];
+            continue;
+        }
+
+        if (line.startsWith('#')) {
+            const resolvedTag = line.includes('URI="') ? resolveTagUriAttr(line, playlistUrl) : line;
+            if (!seenFirstSegmentOrDisc && !line.startsWith('#EXTINF:') && !line.startsWith('#EXT-X-KEY') && !line.startsWith('#EXT-X-BYTERANGE')) {
+                headerLines.push(resolvedTag);
+            } else {
+                pendingMeta.push(resolvedTag);
+            }
+            continue;
+        }
+
+        // Dòng URI của segment (.ts / .m4s / ...)
+        seenFirstSegmentOrDisc = true;
+        let absUrl = line;
+        try {
+            absUrl = new URL(line, playlistUrl).href;
+        } catch {}
+
+        let duration = 0;
+        for (const m of pendingMeta) {
+            const dm = m.match(/^#EXTINF:([\d.]+)/);
+            if (dm) duration = parseFloat(dm[1]) || 0;
+        }
+
+        const prefix = getSegmentPrefix(absUrl);
+        prefixCounts.set(prefix, (prefixCounts.get(prefix) || 0) + 1);
+        totalSegments++;
+
+        currentSection.entries.push({
+            meta: pendingMeta,
+            rawUri: line,
+            absUrl,
+            prefix,
+            duration
+        });
+        currentSection.totalDuration += duration;
+        pendingMeta = [];
+    }
+
+    if (currentSection.entries.length > 0) {
+        sections.push(currentSection);
+    }
+
+    // Xác định thư mục CDN chính của phim (chiếm đa số segment)
+    let dominantPrefix = '';
+    let maxPrefixCount = 0;
+    for (const [prefix, count] of prefixCounts.entries()) {
+        if (count > maxPrefixCount) {
+            maxPrefixCount = count;
+            dominantPrefix = prefix;
+        }
+    }
+
+    // Đánh dấu các khối quảng cáo cần loại bỏ
+    let removedCount = 0;
+    const keptSections = sections.filter((sec, idx) => {
+        const isLastSection = idx === sections.length - 1;
+        const hasExplicitAdUri = sec.entries.some(e =>
+            AD_SEGMENT_PATTERNS.some(re => re.test(e.rawUri) || re.test(e.absUrl))
+        );
+
+        // Khối kẹp giữa #EXT-X-DISCONTINUITY có đường dẫn khác thư mục phim chính và thời lượng ngắn (<= 120s)
+        const allDifferentPrefix = dominantPrefix && sec.entries.every(e => e.prefix !== dominantPrefix);
+        const isShortAlienBlock = sec.bounded && !isLastSection && allDifferentPrefix && sec.totalDuration <= 120 && sec.entries.length <= 30;
+
+        if (hasExplicitAdUri || isShortAlienBlock) {
+            removedCount += sec.entries.length;
+            return false;
+        }
+        return true;
+    });
+
+    // Cơ chế an toàn: Không bao giờ xóa quá 25% tổng segment của phim (tránh lỗi cấu trúc lạ)
+    const finalSections = (totalSegments > 0 && removedCount / totalSegments <= 0.25) ? keptSections : sections;
+
+    const output = [...headerLines];
+    for (const sec of finalSections) {
+        for (const entry of sec.entries) {
+            for (const m of entry.meta) output.push(m);
+            output.push(entry.absUrl);
+        }
+    }
+    output.push('#EXT-X-ENDLIST');
+    return {
+        playlist: output.join('\n') + '\n',
+        removedSegments: (finalSections === keptSections) ? removedCount : 0,
+        totalSegments
+    };
+}
+
+async function buildCleanM3u8(targetUrl, selfBaseUrl) {
+    const cacheKey = `clean_m3u8:${targetUrl}`;
+    const cached = getCache(cacheKey);
+    if (cached) return cached;
+
+    return withDedup(cacheKey, async () => {
+        const res = await http.get(targetUrl, { responseType: 'text', timeout: 5000 });
+        const rawText = typeof res.data === 'string' ? res.data : String(res.data || '');
+        if (!rawText.includes('#EXTM3U')) {
+            throw new Error('Invalid M3U8 payload');
+        }
+
+        // Nếu là Master Playlist chứa danh sách độ phân giải (#EXT-X-STREAM-INF)
+        if (rawText.includes('#EXT-X-STREAM-INF')) {
+            const lines = rawText.split(/\r?\n/);
+            const variantUrls = [];
+            for (let i = 0; i < lines.length; i++) {
+                const l = lines[i].trim();
+                if (l && !l.startsWith('#')) {
+                    try {
+                        variantUrls.push(new URL(l, targetUrl).href);
+                    } catch {}
+                }
+            }
+
+            // KKPhim gần như luôn chỉ có 1 độ phân giải duy nhất -> tải và lọc thẳng trong 1 lượt luôn!
+            if (variantUrls.length === 1) {
+                const subRes = await http.get(variantUrls[0], { responseType: 'text', timeout: 5000 });
+                const subText = typeof subRes.data === 'string' ? subRes.data : String(subRes.data || '');
+                const cleaned = stripAdsFromMediaPlaylist(subText, variantUrls[0]);
+                setCache(cacheKey, cleaned.playlist, 3600);
+                return cleaned.playlist;
+            }
+
+            // Nếu có nhiều độ phân giải: viết lại từng nhánh trỏ qua /clean.m3u8 của chính server
+            const rewritten = lines.map(rawLine => {
+                const l = rawLine.trim();
+                if (!l) return '';
+                if (l.startsWith('#')) {
+                    return l.includes('URI="') ? resolveTagUriAttr(l, targetUrl) : l;
+                }
+                try {
+                    const absVariant = new URL(l, targetUrl).href;
+                    return selfBaseUrl
+                        ? `${selfBaseUrl}/clean.m3u8?url=${encodeURIComponent(absVariant)}`
+                        : absVariant;
+                } catch {
+                    return l;
+                }
+            }).filter(Boolean).join('\n') + '\n';
+
+            setCache(cacheKey, rewritten, 3600);
+            return rewritten;
+        }
+
+        const cleaned = stripAdsFromMediaPlaylist(rawText, targetUrl);
+        setCache(cacheKey, cleaned.playlist, 3600);
+        return cleaned.playlist;
+    });
+}
+
+function getRequestBaseUrl() {
+    const ctxUrl = requestContext.getStore()?.baseUrl;
+    if (ctxUrl) return ctxUrl.replace(/\/$/, '');
+    if (process.env.PUBLIC_URL) return process.env.PUBLIC_URL.replace(/\/$/, '');
+    if (process.env.VERCEL_URL) return `https://${process.env.VERCEL_URL}`.replace(/\/$/, '');
+    return '';
+}
+
+function wrapCleanStreamUrl(m3u8Url, baseUrl) {
+    if (!baseUrl || !m3u8Url) return m3u8Url;
+    return `${baseUrl}/clean.m3u8?url=${encodeURIComponent(m3u8Url)}`;
 }
 
 // ============================================================================
@@ -773,7 +1016,8 @@ builder.defineMetaHandler(async ({ type, id }) => {
 // ============================================================================
 builder.defineStreamHandler(async ({ type, id }) => {
     try {
-        const streamCacheKey = `stream_v110:${type}:${id}`;
+        const baseUrl = getRequestBaseUrl();
+        const streamCacheKey = `stream_v111:${type}:${id}:${baseUrl}`;
         const cachedStreams = getCache(streamCacheKey);
         if (cachedStreams) {
             return {
@@ -900,18 +1144,19 @@ builder.defineStreamHandler(async ({ type, id }) => {
                 const rawServerLabel = server.server_name ? server.server_name.replace(/^#?\s*/, '') : audioInfo.badge;
 
                 if (m3u8Url && m3u8Url.startsWith('http')) {
+                    const cleanUrl = wrapCleanStreamUrl(m3u8Url, baseUrl);
                     directStreams.push({
                         _priority: audioInfo.priority,
                         stream: {
-                            name: `⚡ KKPhim\n${audioInfo.badge}`,
+                            name: `⚡ KKPhim (Không QC)\n${audioInfo.badge}`,
                             title: [
                                 `🎬 ${kkMovieTitle} • ${epLabel}`,
-                                `📺 ${kkQuality} • ${rawServerLabel}`
+                                `📺 ${kkQuality} • ${rawServerLabel} • Đã lọc QC`
                             ].filter(Boolean).join('\n'),
-                            url: m3u8Url,
+                            url: cleanUrl,
                             behaviorHints: {
                                 notWebReady: false,
-                                bingeGroup: `nguonc-kkphim-${audioInfo.group}`
+                                bingeGroup: `nguonc-kkphim-clean-${audioInfo.group}`
                             }
                         }
                     });
@@ -1009,7 +1254,30 @@ app.use((req, res, next) => {
     if (req.path === '/manifest.json') {
         res.setHeader('Cache-Control', 'public, max-age=86400, s-maxage=86400, stale-while-revalidate=86400');
     }
-    next();
+
+    const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim();
+    const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+    const baseUrl = host ? `${proto}://${host}` : '';
+    requestContext.run({ baseUrl }, next);
+});
+
+// Route lọc sạch quảng cáo trong file .m3u8 (chỉ xử lý text playlist ~20KB, video phát trực tiếp từ CDN)
+app.get('/clean.m3u8', async (req, res) => {
+    const rawUrl = req.query?.url ? String(req.query.url).trim() : '';
+    if (!rawUrl || !isSafeM3u8Url(rawUrl)) {
+        return res.status(400).send('Invalid m3u8 url');
+    }
+
+    try {
+        const selfBaseUrl = getRequestBaseUrl();
+        const cleanedPlaylist = await buildCleanM3u8(rawUrl, selfBaseUrl);
+        res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
+        res.setHeader('Cache-Control', 'public, max-age=3600, s-maxage=3600, stale-while-revalidate=86400');
+        return res.status(200).send(cleanedPlaylist);
+    } catch (err) {
+        // Dự phòng tuyệt đối: nếu lỗi đọc/lọc playlist thì chuyển thẳng sang link gốc để không bao giờ lỗi phát
+        return res.redirect(302, rawUrl);
+    }
 });
 
 app.get('/status', (req, res) => {
