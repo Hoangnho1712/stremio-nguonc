@@ -4,7 +4,7 @@ const axios = require('axios');
 const https = require('https');
 const { AsyncLocalStorage } = require('async_hooks');
 
-const ADDON_VERSION = '11.4.0';
+const ADDON_VERSION = '11.5.0';
 const NGUONC_API = 'https://phim.nguonc.com/api';
 const KKPHIM_API = 'https://phimapi.com';
 const KKPHIM_IMG_CDN = 'https://phimimg.com';
@@ -357,17 +357,48 @@ const AD_SEGMENT_PATTERNS = [
     /(?:^|\/)(?:adjump|ads|advert|quangcao|preroll|midroll)\//i
 ];
 
+const HLS_PLAYLIST_HEADERS = {
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+    'Accept': '*/*',
+    'Accept-Language': 'vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7',
+    'Origin': 'https://player.phimapi.com',
+    'Referer': 'https://player.phimapi.com/'
+};
+
 function stripConvertSubdir(absUrl) {
     return absUrl.replace(/\/convertv\d+\//i, '/');
 }
 
-async function checkUrlExists(url) {
-    try {
-        const res = await http.head(url, { timeout: 2000 });
-        return res.status >= 200 && res.status < 400;
-    } catch {
-        return false;
+async function fetchPlaylistText(url) {
+    // 1. Ưu tiên native fetch (HTTP/2 + chuẩn TLS trình duyệt hiện đại) kèm Referer của player KKPhim
+    if (typeof fetch === 'function') {
+        try {
+            const res = await fetch(url, {
+                headers: HLS_PLAYLIST_HEADERS,
+                signal: AbortSignal.timeout(4500)
+            });
+            if (res.ok) return await res.text();
+            if (res.status === 403 || res.status === 401) {
+                const retryRes = await fetch(url, {
+                    headers: { 'User-Agent': HLS_PLAYLIST_HEADERS['User-Agent'], 'Accept': '*/*' },
+                    signal: AbortSignal.timeout(4500)
+                });
+                if (retryRes.ok) return await retryRes.text();
+                throw new Error(`HLS_HTTP_${retryRes.status}`);
+            }
+            throw new Error(`HLS_HTTP_${res.status}`);
+        } catch (err) {
+            if (String(err?.message || '').startsWith('HLS_HTTP_')) throw err;
+        }
     }
+
+    // 2. Dự phòng qua axios (hỗ trợ rejectUnauthorized: false nếu chứng chỉ SSL của CDN bị lỗi)
+    const axRes = await http.get(url, {
+        headers: HLS_PLAYLIST_HEADERS,
+        responseType: 'text',
+        timeout: 4500
+    });
+    return typeof axRes.data === 'string' ? axRes.data : String(axRes.data || '');
 }
 
 function isSafeM3u8Url(rawUrl) {
@@ -412,7 +443,7 @@ function getSegmentPrefix(absUrl) {
     }
 }
 
-async function stripAdsFromMediaPlaylist(rawText, playlistUrl) {
+function stripAdsFromMediaPlaylist(rawText, playlistUrl) {
     const lines = rawText.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
 
     // Tách phần header playlist và phần danh sách segment theo từng khối #EXT-X-DISCONTINUITY
@@ -489,39 +520,21 @@ async function stripAdsFromMediaPlaylist(rawText, playlistUrl) {
         }
     }
 
-    // Kiểm tra xem bản gốc sạch của đoạn convertv*/ (phút ~3) có còn tồn tại ở thư mục cha hay không.
-    // Trên KKPhim (kvp1202.com, phim1280.tv...), bản gốc sạch cùng tên file vẫn nằm ở thư mục cha với PTS liền mạch 100%!
-    let firstConvertCleanUrl = null;
-    for (const sec of sections) {
-        for (const e of sec.entries) {
-            if (CONVERT_AD_RE.test(e.rawUri) || CONVERT_AD_RE.test(e.absUrl)) {
-                firstConvertCleanUrl = stripConvertSubdir(e.absUrl);
-                break;
-            }
-        }
-        if (firstConvertCleanUrl) break;
-    }
-
-    const canRestoreCleanConvert = firstConvertCleanUrl ? await checkUrlExists(firstConvertCleanUrl) : false;
-
-    // Phân loại từng section: 'keep' | 'restore_clean' | 'drop_midroll' | 'drop_replace'
+    // Phân loại từng section:
+    // - 'restore_clean': Đoạn convertv*/ ở phút ~3 -> tráo thẳng về file .ts gốc sạch không quảng cáo ở thư mục cha (không cần gửi HEAD tới CDN)
+    // - 'drop_midroll': Đoạn quảng cáo chèn rời ở phút 15 (/v9/<hash>/segment_*.ts, adjump...) -> xóa bỏ hoàn toàn
+    // - 'keep': Đoạn phim gốc bình thường
     let removedCount = 0;
     let restoredCount = 0;
     const sectionActions = sections.map((sec, idx) => {
         const isLastSection = idx === sections.length - 1;
 
-        // 1. Đoạn convertv*/ ở phút ~3 (KKPhim đè quảng cáo lên đoạn phim gốc)
         const isConvertAd = sec.entries.some(e => CONVERT_AD_RE.test(e.rawUri) || CONVERT_AD_RE.test(e.absUrl));
         if (isConvertAd) {
-            if (canRestoreCleanConvert) {
-                restoredCount += sec.entries.length;
-                return 'restore_clean';
-            }
-            removedCount += sec.entries.length;
-            return 'drop_replace';
+            restoredCount += sec.entries.length;
+            return 'restore_clean';
         }
 
-        // 2. Đoạn quảng cáo chèn rời giữa phim (phút 15: /v9/<hash>/segment_*.ts, adjump, ...)
         const hasExplicitAdUri = sec.entries.some(e =>
             AD_SEGMENT_PATTERNS.some(re => re.test(e.rawUri) || re.test(e.absUrl))
         );
@@ -539,32 +552,18 @@ async function stripAdsFromMediaPlaylist(rawText, playlistUrl) {
     const shouldDrop = totalSegments > 0 && removedCount / totalSegments <= 0.25;
 
     const output = [...headerLines];
-    let hasEmittedSegment = false;
-    let needDiscontinuity = false;
-
     for (let i = 0; i < sections.length; i++) {
         const sec = sections[i];
         const action = sectionActions[i];
 
-        if (shouldDrop && (action === 'drop_midroll' || action === 'drop_replace')) {
-            // Chỉ cần #EXT-X-DISCONTINUITY khi buộc phải xóa đoạn thay thế bị hụt PTS (drop_replace).
-            // Còn drop_midroll (phút 15) có PTS trước & sau nối khít 100% nên bỏ luôn không cần discontinuity!
-            if (action === 'drop_replace' && hasEmittedSegment) {
-                needDiscontinuity = true;
-            }
+        if (shouldDrop && action === 'drop_midroll') {
             continue;
         }
-
-        if (hasEmittedSegment && needDiscontinuity) {
-            output.push('#EXT-X-DISCONTINUITY');
-        }
-        needDiscontinuity = false;
 
         for (const entry of sec.entries) {
             const finalUrl = action === 'restore_clean' ? stripConvertSubdir(entry.absUrl) : entry.absUrl;
             for (const m of entry.meta) output.push(m);
             output.push(finalUrl);
-            hasEmittedSegment = true;
         }
     }
     output.push('#EXT-X-ENDLIST');
@@ -577,13 +576,12 @@ async function stripAdsFromMediaPlaylist(rawText, playlistUrl) {
 }
 
 async function buildCleanM3u8(targetUrl, selfBaseUrl) {
-    const cacheKey = `clean_m3u8_v4:${targetUrl}`;
+    const cacheKey = `clean_m3u8_v5:${targetUrl}`;
     const cached = getCache(cacheKey);
     if (cached) return cached;
 
     return withDedup(cacheKey, async () => {
-        const res = await http.get(targetUrl, { responseType: 'text', timeout: 5000 });
-        const rawText = typeof res.data === 'string' ? res.data : String(res.data || '');
+        const rawText = await fetchPlaylistText(targetUrl);
         if (!rawText.includes('#EXTM3U')) {
             throw new Error('Invalid M3U8 payload');
         }
@@ -603,9 +601,8 @@ async function buildCleanM3u8(targetUrl, selfBaseUrl) {
 
             // KKPhim gần như luôn chỉ có 1 độ phân giải duy nhất -> tải và lọc thẳng trong 1 lượt luôn!
             if (variantUrls.length === 1) {
-                const subRes = await http.get(variantUrls[0], { responseType: 'text', timeout: 5000 });
-                const subText = typeof subRes.data === 'string' ? subRes.data : String(subRes.data || '');
-                const cleaned = await stripAdsFromMediaPlaylist(subText, variantUrls[0]);
+                const subText = await fetchPlaylistText(variantUrls[0]);
+                const cleaned = stripAdsFromMediaPlaylist(subText, variantUrls[0]);
                 setCache(cacheKey, cleaned.playlist, 3600);
                 return cleaned.playlist;
             }
@@ -620,7 +617,7 @@ async function buildCleanM3u8(targetUrl, selfBaseUrl) {
                 try {
                     const absVariant = new URL(l, targetUrl).href;
                     return selfBaseUrl
-                        ? `${selfBaseUrl}/clean.m3u8?url=${encodeURIComponent(absVariant)}`
+                        ? `${selfBaseUrl}/clean.m3u8?v=${ADDON_VERSION}&url=${encodeURIComponent(absVariant)}`
                         : absVariant;
                 } catch {
                     return l;
@@ -631,7 +628,7 @@ async function buildCleanM3u8(targetUrl, selfBaseUrl) {
             return rewritten;
         }
 
-        const cleaned = await stripAdsFromMediaPlaylist(rawText, targetUrl);
+        const cleaned = stripAdsFromMediaPlaylist(rawText, targetUrl);
         setCache(cacheKey, cleaned.playlist, 3600);
         return cleaned.playlist;
     });
@@ -647,7 +644,7 @@ function getRequestBaseUrl() {
 
 function wrapCleanStreamUrl(m3u8Url, baseUrl) {
     if (!baseUrl || !m3u8Url) return m3u8Url;
-    return `${baseUrl}/clean.m3u8?url=${encodeURIComponent(m3u8Url)}`;
+    return `${baseUrl}/clean.m3u8?v=${ADDON_VERSION}&url=${encodeURIComponent(m3u8Url)}`;
 }
 
 // ============================================================================
@@ -1081,7 +1078,7 @@ builder.defineMetaHandler(async ({ type, id }) => {
 builder.defineStreamHandler(async ({ type, id }) => {
     try {
         const baseUrl = getRequestBaseUrl();
-        const streamCacheKey = `stream_v111:${type}:${id}:${baseUrl}`;
+        const streamCacheKey = `stream_v115:${type}:${id}:${baseUrl}`;
         const cachedStreams = getCache(streamCacheKey);
         if (cachedStreams) {
             return {
@@ -1339,7 +1336,9 @@ app.get('/clean.m3u8', async (req, res) => {
         res.setHeader('Cache-Control', 'public, max-age=3600, s-maxage=3600, stale-while-revalidate=86400');
         return res.status(200).send(cleanedPlaylist);
     } catch (err) {
-        // Dự phòng tuyệt đối: nếu lỗi đọc/lọc playlist thì chuyển thẳng sang link gốc để không bao giờ lỗi phát
+        const reason = String(err?.message || 'error').replace(/[^\x20-\x7E]/g, '').slice(0, 120);
+        res.setHeader('X-Clean-Error', reason);
+        res.setHeader('Cache-Control', 'no-store');
         return res.redirect(302, rawUrl);
     }
 });
