@@ -2,9 +2,14 @@ const { addonBuilder, getRouter } = require('stremio-addon-sdk');
 const express = require('express');
 const axios = require('axios');
 const https = require('https');
+const os = require('os');
 const { AsyncLocalStorage } = require('async_hooks');
 
-const ADDON_VERSION = '11.5.0';
+const ADDON_VERSION = '11.6.0';
+const IS_VERCEL = Boolean(process.env.VERCEL);
+const ADDON_ID = process.env.ADDON_ID || (IS_VERCEL ? 'org.nguonc.stremio.v86' : 'org.nguonc.stremio.local');
+const ADDON_NAME = process.env.ADDON_NAME || (IS_VERCEL ? 'NguonC + KKPhim (Direct Không QC)' : 'NguonC + KKPhim (PC Nhà • Không QC)');
+const STREAM_SOURCE_LABEL = IS_VERCEL ? '⚡ KKPhim (Không QC)' : '⚡ KKPhim PC (Không QC)';
 const NGUONC_API = 'https://phim.nguonc.com/api';
 const KKPHIM_API = 'https://phimapi.com';
 const KKPHIM_IMG_CDN = 'https://phimimg.com';
@@ -82,10 +87,12 @@ async function withDedup(key, fn) {
 // CẤU HÌNH MANIFEST STREMIO
 // ============================================================================
 const builder = new addonBuilder({
-    id: 'org.nguonc.stremio.v86',
+    id: ADDON_ID,
     version: ADDON_VERSION,
-    name: 'NguonC + KKPhim (Direct Không QC)',
-    description: 'Bản tối ưu Vercel & Stremio: Lọc sạch quảng cáo m3u8 KKPhim, tốc độ cao, tự chuyển tập, chuẩn Poster/Banner',
+    name: ADDON_NAME,
+    description: IS_VERCEL
+        ? 'Bản Vercel online: Lọc sạch quảng cáo m3u8 KKPhim, tốc độ cao, tự chuyển tập, chuẩn Poster/Banner'
+        : 'Bản chạy trực tiếp trên PC nhà (IP Việt Nam): Lọc sạch 100% quảng cáo KKPhim, không bao giờ bị chặn 404',
     resources: ['catalog', 'meta', 'stream'],
     types: ['movie', 'series', 'anime'],
     idPrefixes: ['tt', 'nguonc_'],
@@ -1211,7 +1218,7 @@ builder.defineStreamHandler(async ({ type, id }) => {
                     directStreams.push({
                         _priority: audioInfo.priority,
                         stream: {
-                            name: `⚡ KKPhim (Không QC)\n${audioInfo.badge}`,
+                            name: `${STREAM_SOURCE_LABEL}\n${audioInfo.badge}`,
                             title: [
                                 `🎬 ${kkMovieTitle} • ${epLabel}`,
                                 `📺 ${kkQuality} • ${rawServerLabel} • Đã lọc QC`
@@ -1361,11 +1368,31 @@ app.get('/health', (req, res) => res.status(200).send('OK'));
 const addonRouter = getRouter(builder.getInterface());
 app.use('/', addonRouter);
 
+function getLanIps() {
+    const ips = [];
+    const nets = os.networkInterfaces();
+    for (const entries of Object.values(nets)) {
+        for (const net of entries || []) {
+            if (net.family === 'IPv4' && !net.internal) {
+                ips.push(net.address);
+            }
+        }
+    }
+    return ips;
+}
+
 // Chỉ mở cổng TCP khi chạy trực tiếp bằng `node index.js` ở máy local;
 // trên Vercel Serverless chỉ export handler `app` để tránh treo tiến trình nền.
-if (!process.env.VERCEL && require.main === module) {
-    app.listen(PORT, () => {
-        console.log(`Addon NguonC + KKPhim v${ADDON_VERSION} running at http://127.0.0.1:${PORT}/manifest.json`);
+if (!IS_VERCEL && require.main === module) {
+    app.listen(PORT, '0.0.0.0', () => {
+        console.log('======================================================');
+        console.log(`  ${ADDON_NAME} v${ADDON_VERSION}`);
+        console.log(`  PC (cai tren may nay):     http://127.0.0.1:${PORT}/manifest.json`);
+        for (const ip of getLanIps()) {
+            console.log(`  TV / Dien thoai (Wi-Fi):   http://${ip}:${PORT}/manifest.json`);
+        }
+        console.log('  Giu cua so nay mo khi xem phim (nhan Ctrl+C de tat).');
+        console.log('======================================================');
     });
 }
 
